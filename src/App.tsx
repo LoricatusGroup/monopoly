@@ -68,16 +68,13 @@ function GameContent() {
   useEffect(() => {
     if (gameState !== 'playing' || !state.roomId) return;
 
-    let newlyLeft: import('./types').Player | null = null;
-    state.players.forEach(p => {
-      if (p.isBankrupt && p.name.includes('(Kilépett)') && !notifiedLeftUids.has(p.id) && p.uid !== localUid) {
-        newlyLeft = p;
-      }
-    });
+    const newlyLeft = state.players.find(p =>
+      p.isBankrupt && p.name.includes('(Kilépett)') && !notifiedLeftUids.has(p.id) && p.uid !== localUid
+    );
 
     if (newlyLeft) {
-      setLeftAlertMsg(`A másik játékos (${(newlyLeft as any).name.replace(' (Kilépett)', '')}) elhagyta a játékot. Akarsz maradni és folytatni?`);
-      setNotifiedLeftUids(prev => new Set(prev).add((newlyLeft as any).id));
+      setLeftAlertMsg(`A másik játékos (${newlyLeft.name.replace(' (Kilépett)', '')}) elhagyta a játékot. Akarsz maradni és folytatni?`);
+      setNotifiedLeftUids(prev => new Set(prev).add(newlyLeft.id));
     }
   }, [state.players, gameState, state.roomId, notifiedLeftUids, localUid]);
 

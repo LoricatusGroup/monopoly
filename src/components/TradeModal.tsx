@@ -255,13 +255,20 @@ export function TradeModal({ disabled }: { disabled?: boolean }) {
 
 /** Trade response modal — shown to recipient of trade offer */
 export function TradeResponseModal() {
-    const { state, dispatch } = useGame();
+    const { state, dispatch, localUid } = useGame();
     const offer = state.tradeOffer;
 
     if (state.phase !== 'trading' || !offer) return null;
 
     const from = state.players.find(p => p.id === offer.fromPlayerId);
     const to = state.players.find(p => p.id === offer.toPlayerId);
+
+    // Only the targeted human responds. A bot target is handled by the bot
+    // engine; in multiplayer only the target's own client may accept/reject so
+    // a third party can't decide someone else's trade.
+    const isMultiplayer = !!state.roomId;
+    const canRespond = !!to && !to.isBot && (!isMultiplayer || to.uid === localUid);
+    if (!canRespond) return null;
 
     return (
         <motion.div

@@ -1,4 +1,4 @@
-import { useReducer, type ReactNode, useMemo, useEffect, useCallback, useState } from 'react';
+import { useReducer, type ReactNode, useMemo, useEffect, useCallback, useState, useRef } from 'react';
 import type { GameAction, GameState } from '../types';
 import { gameReducer, createInitialState } from './gameReducer';
 import { saveGame, loadGame } from './storage';
@@ -27,6 +27,17 @@ export function GameProvider({ children }: { children: ReactNode }) {
         return createInitialState();
     });
 
+    // Always-fresh snapshot of the state for the dispatch closure, so the
+    // reducer is run EXACTLY ONCE per action (no second, divergent run for the
+    // cloud write) and back-to-back dispatches chain off the latest state.
+    const stateRef = useRef<GameState>(state);
+    useEffect(() => { stateRef.current = state; }, [state]);
+
+    // Monotonic version stamped onto each Firestore write. Lets us ignore our
+    // own delayed echo snapshots (which would otherwise roll back a fast
+    // multi-step movement sequence to an earlier, already-superseded state).
+    const versionRef = useRef(0);
+
     // Firebase Auth figyelő
     useEffect(() => {
         return onAuthStateChanged(auth, (user) => {
@@ -34,36 +45,47 @@ export function GameProvider({ children }: { children: ReactNode }) {
         });
     }, []);
 
-    // Firestore szinkronizáció
+    // Firestore szinkronizáció (felhő → lokál)
     useEffect(() => {
-        if (state.roomId) {
-            console.log(`📡 [Loricatus] Kapcsolódás a szobához: ${state.roomId}`);
-            const unsubscribe = onSnapshot(doc(db, 'games', state.roomId), (snapshot) => {
-                if (snapshot.exists()) {
-                    const cloudState = snapshot.data() as GameState;
-                    // Szinkronizáljuk a felhő állapotát a lokálissal
-                    rawDispatch({ type: 'SYNC_STATE', state: cloudState });
-                }
-            }, (error) => {
-                console.error("[Loricatus] Firestore hiba:", error);
-            });
-            return unsubscribe;
-        }
+        if (!state.roomId) return;
+        console.log(`📡 [Loricatus] Kapcsolódás a szobához: ${state.roomId}`);
+        const unsubscribe = onSnapshot(doc(db, 'games', state.roomId), (snapshot) => {
+            if (!snapshot.exists()) return;
+            const raw = snapshot.data() as GameState & { __v?: number };
+            const incomingVersion = raw.__v ?? 0;
+            // Drop stale echoes of our own writes (older than what we've applied).
+            if (incomingVersion < versionRef.current) return;
+            versionRef.current = incomingVersion;
+            const { __v: _ignored, ...cloudState } = raw;
+            void _ignored;
+            stateRef.current = cloudState as GameState;
+            rawDispatch({ type: 'SYNC_STATE', state: cloudState as GameState });
+        }, (error) => {
+            console.error("[Loricatus] Firestore hiba:", error);
+        });
+        return unsubscribe;
     }, [state.roomId]);
 
-    // Kedvezményes dispatch: Optimista frissítés + Firestore szinkron
+    // Compute-once dispatch: run the reducer a single time, apply that exact
+    // result locally, and (in multiplayer) write that same result to Firestore.
+    // This keeps randomness/timestamps identical on every client and prevents
+    // the previous "reducer runs twice → local and cloud diverge" desync.
     const dispatch = useCallback<React.Dispatch<GameAction>>((action) => {
-        // 1. Lokális frissítés (Azonnali válasz)
-        rawDispatch(action);
+        const prev = stateRef.current;
+        const nextState = gameReducer(prev, action);
+        stateRef.current = nextState; // chain synchronous back-to-back dispatches
+        rawDispatch({ type: 'SYNC_STATE', state: nextState });
 
-        // 2. Szinkronizálás a felhőbe, ha van aktív szoba
-        if (state.roomId) {
-            const nextState = gameReducer(state, action);
-            setDoc(doc(db, 'games', state.roomId), nextState).catch(e => {
+        // SYNC_STATE is always an application of already-authoritative state (a
+        // cloud snapshot or a local reset) — never echo it back to the cloud.
+        if (action.type !== 'SYNC_STATE' && nextState.roomId) {
+            const nextVersion = versionRef.current + 1;
+            versionRef.current = nextVersion;
+            setDoc(doc(db, 'games', nextState.roomId), { ...nextState, __v: nextVersion }).catch(e => {
                 console.error("[Loricatus] Felhő szinkronizációs hiba:", e);
             });
         }
-    }, [state]);
+    }, []);
 
     // Auto-save state to LocalStorage
     useEffect(() => {

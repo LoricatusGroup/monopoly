@@ -2,7 +2,7 @@
 // GAME REDUCER — Core State Machine
 // ============================================================
 import type { GameState, GameAction, Player, LogEntry, AuctionState, HouseRules, OwnedProperty } from '../types';
-import { BOARD_SPACES, STARTING_MONEY, GO_SALARY, JAIL_FINE, MAX_HOUSES, MAX_HOTELS } from '../data/board';
+import { BOARD_SPACES, COLOR_GROUPS, STARTING_MONEY, GO_SALARY, JAIL_FINE, MAX_HOUSES, MAX_HOTELS } from '../data/board';
 import { CHANCE_CARDS, COMMUNITY_CARDS, shuffleDeck } from '../data/cards';
 import {
     rollDice, calculateRent, canBuildHouse, canBuildHotel,
@@ -53,6 +53,8 @@ export function createInitialState(): GameState {
         tokenAnimState: 'IDLE',
         totalStepsPending: 0,
         targetPosition: null,
+        pendingCreditorId: null,
+        cardAdvanceRent: null,
     };
 }
 
@@ -80,13 +82,26 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
             };
 
             const updatedOwned = { ...state.ownedProperties };
+            // Return any buildings the leaving player had to the bank supply,
+            // otherwise the global house/hotel pool leaks permanently.
+            let housesReclaimed = 0;
+            let hotelsReclaimed = 0;
             Object.keys(updatedOwned).forEach(propId => {
-                if (updatedOwned[Number(propId)].ownerId === playerLeft.id) {
+                const op = updatedOwned[Number(propId)];
+                if (op.ownerId === playerLeft.id) {
+                    housesReclaimed += op.houses;
+                    if (op.hasHotel) hotelsReclaimed += 1;
                     delete updatedOwned[Number(propId)];
                 }
             });
 
-            let newState = { ...state, players: updatedPlayers, ownedProperties: updatedOwned };
+            let newState = {
+                ...state,
+                players: updatedPlayers,
+                ownedProperties: updatedOwned,
+                houses_available: state.houses_available + housesReclaimed,
+                hotels_available: state.hotels_available + hotelsReclaimed,
+            };
             newState = addLog(newState, 'system', `🚨 ${playerLeft.name} megszakította a kapcsolatot. Minden ingatlana újra szabad!`, 'system');
 
             // Ha épp ő volt soron, lezárjuk a kört
@@ -144,6 +159,7 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
                 ...createInitialState(),
                 roomId: state.roomId,
                 hostId: state.hostId,
+                joinedUids: state.joinedUids,
                 players: updatedPlayers,
                 ownedProperties: newOwned,
                 phase: 'rolling',
@@ -222,6 +238,16 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
                 totalStepsPending: dice.total,
                 tokenAnimState: 'MOVING'
             };
+        }
+
+        // ──────────────────────────── TRY JAIL DOUBLES ────────────────────────────
+        case 'TRY_JAIL_DOUBLES': {
+            // Attempting to roll out of jail is identical to a normal roll;
+            // ROLL_DICE already contains the full in-jail branch (escape on
+            // doubles, +1 jail turn otherwise, forced fine after 3 turns).
+            // Without this case the reducer silently dropped the action and a
+            // jailed human/bot could deadlock the whole game.
+            return gameReducer(state, { type: 'ROLL_DICE' });
         }
 
         // ──────────────────────────── SET_TOKEN_ANIM ────────────────────────────
@@ -320,10 +346,13 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
             const communityJailCard = COMMUNITY_CARDS.find(c => c.action.kind === 'get-out-of-jail');
             const newChanceDeck = [...state.chanceDeck];
             const newCommunityDeck = [...state.communityDeck];
-            // Return to chance deck if it's missing from there
-            if (chanceJailCard && !newChanceDeck.find(c => c.id === chanceJailCard.id)) {
+            // Restore each deck's own get-out-of-jail card if it is currently
+            // missing (these must be independent checks — the previous else-if
+            // could push the card into the wrong deck and drop the other one).
+            if (chanceJailCard && !newChanceDeck.some(c => c.id === chanceJailCard.id)) {
                 newChanceDeck.push(chanceJailCard);
-            } else if (communityJailCard && !newCommunityDeck.find(c => c.id === communityJailCard.id)) {
+            }
+            if (communityJailCard && !newCommunityDeck.some(c => c.id === communityJailCard.id)) {
                 newCommunityDeck.push(communityJailCard);
             }
             let newState: GameState = { ...state, players: updated, phase: 'rolling', chanceDeck: newChanceDeck, communityDeck: newCommunityDeck };
@@ -469,6 +498,15 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
             if (owned.houses > 0 || owned.hasHotel) return state;
 
             const space = BOARD_SPACES[action.spaceId];
+            // Can't mortgage while ANY property in the color group still has
+            // buildings — all houses/hotels in the group must be sold first.
+            if (space.property) {
+                const groupHasBuildings = (COLOR_GROUPS[space.property.colorGroup] || []).some(gsid => {
+                    const o = state.ownedProperties[gsid];
+                    return o && (o.houses > 0 || o.hasHotel);
+                });
+                if (groupHasBuildings) return state;
+            }
             const mortgageValue = space.property?.mortgageValue || space.railroad?.mortgageValue || space.utility?.mortgageValue || 0;
 
             const updatedPlayers = [...state.players];
@@ -528,6 +566,11 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
                 }
                 case 'move-to': {
                     // AAA Movement: teleport helyett szekvenciális léptetés
+                    // Guard: if the target equals the current position the async
+                    // mover would never start (deadlock) — resolve the landing now.
+                    if (card.action.position === cp.position) {
+                        return processLanding({ ...newState, phase: 'landed' });
+                    }
                     return {
                         ...newState,
                         phase: 'moving',
@@ -598,11 +641,17 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
                 }
                 case 'advance-to-nearest-railroad': {
                     const target = nearestRailroad(cp.position);
-                    return { ...newState, phase: 'moving', targetPosition: target, tokenAnimState: 'MOVING' };
+                    // Official rule: rent on the reached railroad is DOUBLE.
+                    const ns: GameState = { ...newState, cardAdvanceRent: 'railroad-double' };
+                    if (target === cp.position) return processLanding({ ...ns, phase: 'landed' });
+                    return { ...ns, phase: 'moving', targetPosition: target, tokenAnimState: 'MOVING' };
                 }
                 case 'advance-to-nearest-utility': {
                     const target = nearestUtility(cp.position);
-                    return { ...newState, phase: 'moving', targetPosition: target, tokenAnimState: 'MOVING' };
+                    // Official rule: pay 10x the dice roll regardless of how many utilities are owned.
+                    const ns: GameState = { ...newState, cardAdvanceRent: 'utility-10x' };
+                    if (target === cp.position) return processLanding({ ...ns, phase: 'landed' });
+                    return { ...ns, phase: 'moving', targetPosition: target, tokenAnimState: 'MOVING' };
                 }
             }
 
@@ -623,7 +672,7 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
 
             // If doubled and not in jail AND timer still active, roll again
             if (!timerExpired && state.dice?.isDouble && !cp.inJail && state.doublesCount > 0) {
-                return { ...state, phase: 'rolling', drawnCard: null };
+                return { ...state, phase: 'rolling', drawnCard: null, targetPosition: null, cardAdvanceRent: null, pendingCreditorId: null };
             }
 
             // Next player
@@ -655,6 +704,9 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
                 drawnCard: null,
                 turnTimer: Date.now() + 60000,
                 tokenAnimState: 'IDLE',
+                targetPosition: null,
+                cardAdvanceRent: null,
+                pendingCreditorId: null,
             };
             newState = addLog(newState, state.players[nextIndex].id, `▶️ ${state.players[nextIndex].name} köre következik.`, 'system');
             return newState;
@@ -663,7 +715,10 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
         // ──────────────────────────── DECLARE BANKRUPTCY (#71, #72) ────────────────────────────
         case 'DECLARE_BANKRUPTCY': {
             const cp = state.players[state.currentPlayerIndex];
-            const creditorId = action.creditorId;
+            // Fall back to the creditor remembered when this player was driven
+            // into debt by rent, so a rent-bankruptcy routes the estate to the
+            // owner who was owed instead of to the bank.
+            const creditorId = action.creditorId ?? state.pendingCreditorId ?? undefined;
             const updatedPlayers = [...state.players];
             updatedPlayers[state.currentPlayerIndex] = { ...cp, isBankrupt: true, money: 0, properties: [] };
 
@@ -673,7 +728,11 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
                 // #71: Bankruptcy TO A PLAYER — transfer all properties + money to creditor
                 const creditor = state.players.find(p => p.id === creditorId);
                 if (creditor) {
-                    const totalTransfer = Math.max(0, cp.money); // any remaining money
+                    // cp.money is negative by exactly the amount the debtor could
+                    // NOT pay; adding it back to the creditor claws back the
+                    // earlier over-credit so the money supply stays consistent
+                    // (creditor nets the debtor's real cash, never a phantom full rent).
+                    const totalTransfer = cp.money;
                     const transferredProps: number[] = [];
 
                     cp.properties.forEach(sid => {
@@ -861,13 +920,25 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
         // ──────────────────────────── PROPOSE TRADE (#51-57) ────────────────────────────
         case 'PROPOSE_TRADE': {
             const offer = action.offer;
-            // Validate: can't trade with buildings
-            for (const sid of [...offer.offeredProperties, ...offer.requestedProperties]) {
-                const owned = state.ownedProperties[sid];
-                if (owned && (owned.houses > 0 || owned.hasHotel)) {
-                    return state; // #53: can't trade improved properties
-                }
-            }
+            // Can't trade with yourself.
+            if (offer.fromPlayerId === offer.toPlayerId) return state;
+            // Money offers must be non-negative.
+            if (offer.offeredMoney < 0 || offer.requestedMoney < 0) return state;
+            // Ownership: offered props must belong to proposer, requested to target.
+            const proposerOwns = offer.offeredProperties.every(sid => state.ownedProperties[sid]?.ownerId === offer.fromPlayerId);
+            const targetOwns = offer.requestedProperties.every(sid => state.ownedProperties[sid]?.ownerId === offer.toPlayerId);
+            if (!proposerOwns || !targetOwns) return state;
+            // Can't trade any property whose color group still has buildings
+            // (official rule: sell all buildings in the group first).
+            const anyGroupBuilt = [...offer.offeredProperties, ...offer.requestedProperties].some(sid => {
+                const space = BOARD_SPACES[sid];
+                if (!space?.property) return false;
+                return (COLOR_GROUPS[space.property.colorGroup] || []).some(gsid => {
+                    const o = state.ownedProperties[gsid];
+                    return o && (o.houses > 0 || o.hasHotel);
+                });
+            });
+            if (anyGroupBuilt) return state;
 
             let newState: GameState = { ...state, tradeOffer: offer, phase: 'trading' };
             const fromPlayer = state.players.find(p => p.id === offer.fromPlayerId);
@@ -882,12 +953,45 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
             const offer = state.tradeOffer;
             if (!offer) return state;
 
+            // Defensive guard — a self-trade or stale offer referencing a
+            // property no longer owned by the lister would corrupt the players'
+            // property arrays (ghost properties). Cancel such offers outright.
+            const cancelTrade = (): GameState => ({ ...state, tradeOffer: null, phase: 'turn-end' });
+            if (offer.fromPlayerId === offer.toPlayerId) return cancelTrade();
+
             const from = state.players.find(p => p.id === offer.fromPlayerId);
             const to = state.players.find(p => p.id === offer.toPlayerId);
-            if (!from || !to) return state;
+            if (!from || !to) return cancelTrade();
 
-            // Check money
+            // Re-validate ownership at accept time (state may have changed since propose).
+            const fromOwnsOffered = offer.offeredProperties.every(sid => state.ownedProperties[sid]?.ownerId === offer.fromPlayerId);
+            const toOwnsRequested = offer.requestedProperties.every(sid => state.ownedProperties[sid]?.ownerId === offer.toPlayerId);
+            if (!fromOwnsOffered || !toOwnsRequested) return cancelTrade();
+
+            // Re-check that no traded property's color group gained buildings.
+            const groupBuilt = [...offer.offeredProperties, ...offer.requestedProperties].some(sid => {
+                const space = BOARD_SPACES[sid];
+                if (!space?.property) return false;
+                return (COLOR_GROUPS[space.property.colorGroup] || []).some(gsid => {
+                    const o = state.ownedProperties[gsid];
+                    return o && (o.houses > 0 || o.hasHotel);
+                });
+            });
+            if (groupBuilt) return cancelTrade();
+
+            // Check money (insufficient funds → keep the offer open to adjust)
             if (from.money < offer.offeredMoney || to.money < offer.requestedMoney) return state;
+
+            // 10% mortgage interest is owed by whoever RECEIVES a mortgaged property.
+            const interestFor = (ids: number[]): number => ids.reduce((sum, sid) => {
+                const o = state.ownedProperties[sid];
+                if (!o?.isMortgaged) return sum;
+                const sp = BOARD_SPACES[sid];
+                const mv = sp.property?.mortgageValue || sp.railroad?.mortgageValue || sp.utility?.mortgageValue || 0;
+                return sum + Math.ceil(mv * 0.1);
+            }, 0);
+            const toInterest = interestFor(offer.offeredProperties);     // `to` receives offered props
+            const fromInterest = interestFor(offer.requestedProperties); // `from` receives requested props
 
             // Transfer properties & money
             const newOwned = { ...state.ownedProperties };
@@ -898,7 +1002,7 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
                     return {
                         ...p,
                         properties: newProps,
-                        money: p.money - offer.offeredMoney + offer.requestedMoney,
+                        money: p.money - offer.offeredMoney + offer.requestedMoney - fromInterest,
                     };
                 }
                 if (p.id === offer.toPlayerId) {
@@ -907,7 +1011,7 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
                     return {
                         ...p,
                         properties: newProps,
-                        money: p.money - offer.requestedMoney + offer.offeredMoney,
+                        money: p.money - offer.requestedMoney + offer.offeredMoney - toInterest,
                     };
                 }
                 return p;
@@ -1033,13 +1137,17 @@ function processLanding(state: GameState): GameState {
         case 'railroad':
         case 'utility': {
             const owner = state.ownedProperties[space.id];
+            const advanceRent = state.cardAdvanceRent;
             if (!owner) {
                 // Unowned — offer purchase
-                newState = { ...newState, phase: 'landed' };
+                newState = { ...newState, phase: 'landed', cardAdvanceRent: null };
             } else if (owner.ownerId !== cp.id && !owner.isMortgaged) {
                 // Pay rent
                 const diceTotal = state.dice?.total || 7;
-                const rent = calculateRent(state, space, diceTotal);
+                let rent = calculateRent(state, space, diceTotal);
+                // Special rent rules triggered by an "advance to nearest" card.
+                if (advanceRent === 'railroad-double' && space.type === 'railroad') rent *= 2;
+                if (advanceRent === 'utility-10x' && space.type === 'utility') rent = diceTotal * 10;
                 const ownerPlayer = state.players.find(p => p.id === owner.ownerId);
                 if (ownerPlayer && !ownerPlayer.isBankrupt) {
                     const updatedPlayers = state.players.map(p => {
@@ -1047,13 +1155,22 @@ function processLanding(state: GameState): GameState {
                         if (p.id === owner.ownerId) return { ...p, money: p.money + rent };
                         return p;
                     });
-                    newState = { ...newState, players: updatedPlayers, phase: 'turn-end' };
+                    const payerWentNegative = (cp.money - rent) < 0;
+                    newState = {
+                        ...newState,
+                        players: updatedPlayers,
+                        phase: 'turn-end',
+                        cardAdvanceRent: null,
+                        // Remember the creditor so a subsequent bankruptcy hands
+                        // the estate to the owner who was owed, not the bank.
+                        pendingCreditorId: payerWentNegative ? owner.ownerId : state.pendingCreditorId,
+                    };
                     newState = addLog(newState, cp.id, `💰 ${cp.name} fizetett ${rent}k bérleti díjat ${ownerPlayer.name}-nak/-nek.`, 'rent');
                 } else {
-                    newState = { ...newState, phase: 'turn-end' };
+                    newState = { ...newState, phase: 'turn-end', cardAdvanceRent: null };
                 }
             } else {
-                newState = { ...newState, phase: 'turn-end' };
+                newState = { ...newState, phase: 'turn-end', cardAdvanceRent: null };
             }
             break;
         }
@@ -1061,8 +1178,10 @@ function processLanding(state: GameState): GameState {
         case 'tax': {
             let amount = space.tax!.amount;
 
-            // #95: Income Tax 10% option
-            if (space.name.includes('Jövedelemadó') && state.houseRules.incomeTax_percentage) {
+            // #95: Income Tax 10% option. The "income tax" space is the 200k tax
+            // (the previous `name.includes('Jövedelemadó')` check never matched
+            // any real board space, so this house rule was dead code).
+            if (space.tax!.amount === 200 && state.houseRules.incomeTax_percentage) {
                 const netWorth = calculateNetWorth(state, cp.id);
                 const tenPercent = Math.floor(netWorth * 0.1);
                 // Usually the choice is "pay 200 or 10%", so we auto-choose the better for player

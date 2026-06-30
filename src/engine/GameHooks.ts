@@ -107,6 +107,10 @@ export function useTokenAnimReset() {
         if (!isMyTurn) return; // Csak az aktuális játékos resetelhet, hogy ne legyen loop
 
         if (state.tokenAnimState === 'MOVING') {
+            // Don't collapse the movement animation while a step sequence is
+            // still running — MOVE_STEP flips it back to IDLE when it finishes.
+            // (Previously this 600ms reset cut off any move longer than ~3 steps.)
+            if (state.phase === 'moving' || state.totalStepsPending > 0) return;
             const timeout = setTimeout(() => {
                 dispatch({ type: 'SET_TOKEN_ANIM', animState: 'IDLE' });
             }, 600);
@@ -118,5 +122,5 @@ export function useTokenAnimReset() {
             }, 2000);
             return () => clearTimeout(timeout);
         }
-    }, [state.tokenAnimState, dispatch, state.roomId, localUid, state.currentPlayerIndex]);
+    }, [state.tokenAnimState, state.phase, state.totalStepsPending, dispatch, state.roomId, localUid, state.currentPlayerIndex]);
 }

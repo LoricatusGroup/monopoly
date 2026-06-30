@@ -11,18 +11,6 @@ export function rollDice(): DiceResult {
     return { die1, die2, isDouble: die1 === die2, total: die1 + die2 };
 }
 
-// ---- Movement ----
-export function movePlayer(player: Player, steps: number): { newPosition: number; passedGo: boolean } {
-    const newPosition = (player.position + steps) % 40;
-    const passedGo = player.position + steps >= 40;
-    return { newPosition, passedGo };
-}
-
-export function movePlayerTo(player: Player, position: number): { passedGo: boolean } {
-    const passedGo = position < player.position && position !== 10; // going to jail doesn't pass GO
-    return { passedGo };
-}
-
 // ---- Ownership ----
 export function getSpaceOwner(state: GameState, spaceId: number): Player | null {
     const owned = state.ownedProperties[spaceId];
@@ -238,7 +226,8 @@ export function calculateNetWorth(state: GameState, playerId: string): number {
         }
         if (owned) {
             netWorth += owned.houses * (space?.property?.houseCost || 0);
-            if (owned.hasHotel) netWorth += (space?.property?.houseCost || 0);
+            // A hotel represents 5 buildings' worth of spend (4 houses + the hotel).
+            if (owned.hasHotel) netWorth += 5 * (space?.property?.houseCost || 0);
         }
     });
 

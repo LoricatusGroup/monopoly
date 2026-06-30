@@ -1,5 +1,5 @@
 import { useGame, useTurnTimerExpired } from '../engine/GameHooks';
-import { BOARD_SPACES, COLOR_GROUP_COLORS } from '../data/board';
+import { BOARD_SPACES, COLOR_GROUP_COLORS, COLOR_GROUPS } from '../data/board';
 import { canBuildHouse, canBuildHotel, canSellHouse } from '../engine/gameLogic';
 
 interface SpaceDetailProps {
@@ -25,6 +25,18 @@ export function SpaceDetail({ spaceId, onClose }: SpaceDetailProps) {
     const colorHex = space.property?.colorGroup ? COLOR_GROUP_COLORS[space.property.colorGroup] : '#555';
     const isProperty = space.type === 'property' || space.type === 'railroad' || space.type === 'utility';
     const isMine = owned?.ownerId === currentPlayer?.id;
+
+    // Mortgage eligibility / cost helpers (mirror the reducer's rules so the UI
+    // doesn't offer actions the reducer will silently reject).
+    const mortgageValue = space.property?.mortgageValue || space.railroad?.mortgageValue || space.utility?.mortgageValue || 0;
+    const unmortgageCost = Math.ceil(mortgageValue * 1.1);
+    const canAffordUnmortgage = (currentPlayer?.money ?? 0) >= unmortgageCost;
+    const groupHasBuildings = space.property
+        ? (COLOR_GROUPS[space.property.colorGroup] || []).some(gsid => {
+            const o = state.ownedProperties[gsid];
+            return o && (o.houses > 0 || o.hasHotel);
+        })
+        : false;
 
     return (
         <div className="property-popup" onClick={onClose}>
@@ -130,29 +142,30 @@ export function SpaceDetail({ spaceId, onClose }: SpaceDetailProps) {
                             <button
                                 className="btn-secondary"
                                 onClick={() => dispatch({ type: 'SELL_HOUSE', spaceId })}
-                                disabled={actionDisabled}
+                                disabled={isExpired || actionDisabled}
                                 style={{ borderColor: '#f87171' }}
                             >
                                 🏚️ LOD Szint eltávolítása (+{Math.floor((space.property?.houseCost || 0) / 2)}k)
                             </button>
                         )}
-                        {!owned?.isMortgaged && owned?.houses === 0 && !owned?.hasHotel && (
+                        {!owned?.isMortgaged && owned?.houses === 0 && !owned?.hasHotel && !groupHasBuildings && (
                             <button
                                 className="btn-secondary"
                                 onClick={() => dispatch({ type: 'MORTGAGE_PROPERTY', spaceId })}
                                 disabled={isExpired || actionDisabled}
                                 title={isExpired ? "Lejárt az időd!" : ""}
                             >
-                                🏦 Jelzálogba adás
+                                🏦 Jelzálogba adás (+{mortgageValue}k)
                             </button>
                         )}
                         {owned?.isMortgaged && (
                             <button
                                 className="btn-secondary"
                                 onClick={() => dispatch({ type: 'UNMORTGAGE_PROPERTY', spaceId })}
-                                disabled={actionDisabled}
+                                disabled={isExpired || actionDisabled || !canAffordUnmortgage}
+                                title={!canAffordUnmortgage ? `Nincs elég pénzed (${unmortgageCost}k kell)` : isExpired ? "Lejárt az időd!" : ""}
                             >
-                                ✅ Jelzálog kiváltása
+                                ✅ Jelzálog kiváltása (-{unmortgageCost}k)
                             </button>
                         )}
                     </div>

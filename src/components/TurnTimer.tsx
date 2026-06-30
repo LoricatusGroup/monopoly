@@ -17,18 +17,14 @@ export function TurnTimer() {
     useEffect(() => {
         if (shouldReset) return;
 
-        const interval = setInterval(() => {
-            const now = Date.now();
-            const diff = Math.max(0, Math.floor((state.turnTimer! - now) / 1000));
+        const compute = () => {
+            const diff = Math.max(0, Math.floor((state.turnTimer! - Date.now()) / 1000));
             setTimeLeft(diff);
-
-            if (diff <= 0) {
-                // Time's up!
-                // For now, we don't force end turn automatically for humans to avoid frustration,
-                // but we could. For bots, they move faster anyway.
-                // clearInterval(interval);
-            }
-        }, 1000);
+        };
+        // Show the value immediately instead of leaving the timer blank for the
+        // first full second of every turn.
+        compute();
+        const interval = setInterval(compute, 1000);
 
         return () => clearInterval(interval);
     }, [state.turnTimer, state.phase]);

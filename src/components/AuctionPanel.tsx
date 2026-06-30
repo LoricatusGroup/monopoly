@@ -8,7 +8,7 @@ import { BOARD_SPACES, COLOR_GROUP_COLORS } from '../data/board';
 import type { ColorGroup } from '../types';
 
 export function AuctionPanel() {
-    const { state, dispatch } = useGame();
+    const { state, dispatch, localUid } = useGame();
     const auction = state.auction;
     const [bidAmount, setBidAmount] = useState(10);
 
@@ -27,7 +27,11 @@ export function AuctionPanel() {
     const highestBidder = auction.currentBidderId
         ? state.players.find(p => p.id === auction.currentBidderId)
         : null;
-    const isHumanTurn = currentBidder && !currentBidder.isBot;
+    // Only the local human whose turn it is may act — in multiplayer the bid
+    // reducer attributes the action to the indexed bidder, so without this gate
+    // any client could bid/pass on another player's behalf.
+    const isMultiplayer = !!state.roomId;
+    const isHumanTurn = !!currentBidder && !currentBidder.isBot && (!isMultiplayer || currentBidder.uid === localUid);
 
     const colorHex = space?.property?.colorGroup
         ? COLOR_GROUP_COLORS[space.property.colorGroup as ColorGroup]

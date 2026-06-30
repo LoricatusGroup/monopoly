@@ -197,6 +197,11 @@ export interface GameState {
     // --- Új mezők a szekvenciális mozgáshoz (AAA PhysX) ---
     totalStepsPending: number;
     targetPosition: number | null;
+    // Creditor remembered when a player is driven into debt (rent), used so a
+    // later bankruptcy routes assets to the right player instead of the bank.
+    pendingCreditorId?: string | null;
+    // Special rent rule pending after an "advance to nearest" card resolves.
+    cardAdvanceRent?: 'railroad-double' | 'utility-10x' | null;
     roomId?: string | null;
     hostId?: string | null;
     joinedUids?: string[];

@@ -6,7 +6,7 @@
 import { useState, useEffect } from 'react';
 import { auth, db } from '../engine/firebase';
 import { signInAnonymously, onAuthStateChanged, type User } from 'firebase/auth';
-import { doc, setDoc, getDoc, onSnapshot, updateDoc, arrayUnion } from 'firebase/firestore';
+import { doc, setDoc, getDoc, onSnapshot, updateDoc, arrayUnion, arrayRemove, runTransaction } from 'firebase/firestore';
 import { useGame } from '../engine/GameHooks';
 import { createInitialState } from '../engine/gameReducer';
 import { motion } from 'framer-motion';
@@ -73,7 +73,14 @@ export function MultiplayerLobby({ onGameJoined }: LobbyProps) {
         setError(null);
         try {
             console.log("[Loricatus] Létrehozás kezdődik, User UID:", user.uid);
-            const newId = generateRoomId();
+            // Avoid clobbering an existing in-progress game that happens to have
+            // the same random 4-char code.
+            let newId = generateRoomId();
+            for (let attempt = 0; attempt < 5; attempt++) {
+                const existing = await getDoc(doc(db, 'games', newId));
+                if (!existing.exists()) break;
+                newId = generateRoomId();
+            }
             const initialState = createInitialState();
 
             const gameData = {
@@ -90,9 +97,9 @@ export function MultiplayerLobby({ onGameJoined }: LobbyProps) {
             console.log("[Loricatus] Csatlakozva az új szobához");
             onGameJoined(newId, user.uid);
             setIsHost(true);
-        } catch (e: any) {
+        } catch (e) {
             console.error("[Loricatus] Szobakészítés HIBA:", e);
-            setError("Sikertelen szobakészítés: " + e.message);
+            setError("Sikertelen szobakészítés: " + (e instanceof Error ? e.message : String(e)));
         } finally {
             console.log("[Loricatus] Szobakészítés finally blokk");
             setLoading(false);
@@ -103,38 +110,28 @@ export function MultiplayerLobby({ onGameJoined }: LobbyProps) {
         if (!user || !roomIdInput) return;
         setLoading(true);
         setError(null);
+        const id = 'LR-' + roomIdInput.toUpperCase().trim();
         try {
-            console.log("[Loricatus] Csatlakozás szobához, id:", roomIdInput);
-            const id = 'LR-' + roomIdInput.toUpperCase().trim();
+            console.log("[Loricatus] Csatlakozás szobához, id:", id);
             const docRef = doc(db, 'games', id);
-            console.log("[Loricatus] Adatok lekérése a Firestore-ból...");
-            const docSnap = await getDoc(docRef);
-            console.log("[Loricatus] Adatok lekérve", docSnap.exists());
-
-            if (!docSnap.exists()) {
-                setError("A megadott küldetéskód nem létezik.");
-                setLoading(false);
-                return;
-            }
-
-            const data = docSnap.data();
-            if (data.joinedUids && data.joinedUids.length >= 4) {
-                setError("A küldetés már megtelt.");
-                setLoading(false);
-                return;
-            }
-
-            if (!data.joinedUids.includes(user.uid)) {
-                console.log("[Loricatus] Új ügynök csatlakozik, updateDoc hívás");
-                await updateDoc(docRef, {
-                    joinedUids: arrayUnion(user.uid)
-                });
-            }
+            // Atomic check-and-join: reading then writing separately let >4
+            // players race past the capacity cap. A transaction closes that gap.
+            await runTransaction(db, async (tx) => {
+                const snap = await tx.get(docRef);
+                if (!snap.exists()) throw new Error('NO_ROOM');
+                const uids: string[] = snap.data().joinedUids || [];
+                if (uids.includes(user.uid)) return; // already joined
+                if (uids.length >= 4) throw new Error('FULL');
+                tx.update(docRef, { joinedUids: arrayUnion(user.uid) });
+            });
 
             onGameJoined(id, user.uid);
-        } catch (e: any) {
+        } catch (e) {
             console.error("[Loricatus] Csatlakozás HIBA:", e);
-            setError("Hiba a csatlakozáskor: " + e.message);
+            const msg = e instanceof Error ? e.message : String(e);
+            if (msg === 'NO_ROOM') setError("A megadott küldetéskód nem létezik.");
+            else if (msg === 'FULL') setError("A küldetés már megtelt.");
+            else setError("Hiba a csatlakozáskor: " + msg);
         } finally {
             console.log("[Loricatus] Csatlakozás finally blokk");
             setLoading(false);
@@ -179,8 +176,10 @@ export function MultiplayerLobby({ onGameJoined }: LobbyProps) {
         if (state.roomId && user) {
             try {
                 const docRef = doc(db, 'games', state.roomId);
+                // arrayRemove is atomic — filtering a stale local snapshot could
+                // clobber concurrent joins/bot additions.
                 await updateDoc(docRef, {
-                    joinedUids: joinedUids.filter(uid => uid !== user.uid)
+                    joinedUids: arrayRemove(user.uid)
                 });
             } catch (e) {
                 console.error("[Loricatus] Kilépés hiba:", e);

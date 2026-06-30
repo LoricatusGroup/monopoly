@@ -1,6 +1,6 @@
 import { initializeApp } from 'firebase/app';
 import { getAuth } from 'firebase/auth';
-import { getFirestore } from 'firebase/firestore';
+import { initializeFirestore } from 'firebase/firestore';
 
 const firebaseConfig = {
     apiKey: "AIzaSyAO4uW3KnG2EN3OzfLiV_fmtJlVQOaO08A",
@@ -13,4 +13,6 @@ const firebaseConfig = {
 
 const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
-export const db = getFirestore(app);
+// ignoreUndefinedProperties: optional GameState fields (roomId/hostId/…) may be
+// undefined; without this, setDoc throws "Unsupported field value: undefined".
+export const db = initializeFirestore(app, { ignoreUndefinedProperties: true });

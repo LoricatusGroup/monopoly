@@ -10,7 +10,7 @@ import { getBotAction, BOT_DELAY } from './botEngine';
  * Should be called once at the app level.
  */
 export function useBotPlayer() {
-    const { state, dispatch } = useGame();
+    const { state, dispatch, localUid } = useGame();
     const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
     useEffect(() => {
@@ -22,6 +22,12 @@ export function useBotPlayer() {
 
         // Only act if game is in progress
         if (state.phase === 'setup' || state.phase === 'game-over') return;
+
+        // In multiplayer ONLY the host drives bots — otherwise every connected
+        // client would dispatch (and cloud-write) the same bot action at once,
+        // causing conflicting writes and RNG chaos.
+        const isHost = !state.roomId || state.hostId === localUid;
+        if (!isHost) return;
 
         // Find who is supposed to act now
         let actingId: string | null = null;
@@ -50,5 +56,5 @@ export function useBotPlayer() {
                 timerRef.current = null;
             }
         };
-    }, [state, dispatch]);
+    }, [state, dispatch, localUid]);
 }

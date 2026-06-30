@@ -4,7 +4,7 @@
 // ============================================================
 import type { GameState, GameAction } from '../types';
 import { BOARD_SPACES } from '../data/board';
-import { canBuildHouse, canBuildHotel } from './gameLogic';
+import { canBuildHouse, canBuildHotel, canSellHouse } from './gameLogic';
 
 /**
  * Returns the next action for a bot player, or null if no action needed.
@@ -64,14 +64,13 @@ export function getBotAction(state: GameState): GameAction | null {
         case 'turn-end': {
             // #18: Bot Debt settlement logic
             if (activePlayer.money < 0) {
-                // 1. Sell any house/hotel
+                // 1. Sell a building — but only one the even-sell rule actually
+                //    permits, otherwise the reducer no-ops and the bot would
+                //    re-dispatch the same illegal SELL_HOUSE forever (deadlock).
                 for (const sid of activePlayer.properties) {
                     const owned = state.ownedProperties[sid];
-                    if (owned && (owned.houses > 0 || owned.hasHotel)) {
-                        const space = BOARD_SPACES[sid];
-                        if (space.property) {
-                            return { type: 'SELL_HOUSE', spaceId: sid };
-                        }
+                    if (owned && (owned.houses > 0 || owned.hasHotel) && canSellHouse(state, activePlayer.id, sid)) {
+                        return { type: 'SELL_HOUSE', spaceId: sid };
                     }
                 }
 

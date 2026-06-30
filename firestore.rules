@@ -1,0 +1,38 @@
+rules_version = '2';
+
+// Firestore security rules for "Monopoly by Loricatus".
+//
+// IMPORTANT: these rules are NOT applied automatically by the GitHub Pages
+// build. Deploy them with the Firebase CLI for them to take effect:
+//
+//   firebase deploy --only firestore:rules
+//
+// The game state is still computed on the client, so these rules cannot
+// validate the *legality* of individual moves — full anti-cheat would require
+// server-side validation (Cloud Functions). What they DO enforce is that only
+// authenticated users who actually joined a room can read or mutate that room's
+// document, instead of the previous "anyone can read/write any room" default.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /games/{roomId} {
+      // Must be signed in (anonymous auth counts) to see a room.
+      allow read: if request.auth != null;
+
+      // A room can be created only by the user declaring themselves its host.
+      allow create: if request.auth != null
+                    && request.resource.data.hostId == request.auth.uid;
+
+      // A room can only be updated by a user who is already a member of it.
+      // (Joining is done via an arrayUnion update guarded in the client, and a
+      //  member may add themselves to joinedUids.)
+      allow update: if request.auth != null
+                    && (
+                      request.auth.uid in resource.data.joinedUids
+                      || request.auth.uid in request.resource.data.joinedUids
+                    );
+
+      // Rooms are never deleted from the client.
+      allow delete: if false;
+    }
+  }
+}
